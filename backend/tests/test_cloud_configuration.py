@@ -167,6 +167,7 @@ def test_auth_middleware_returns_503_on_database_error(monkeypatch):
 def test_readiness_endpoint_reports_db_connectivity(monkeypatch):
     from app import main
 
+    monkeypatch.setattr(settings, "auth_required", True)
     with TestClient(app) as client:
         r = client.get("/api/health/ready")
         assert r.status_code == 200

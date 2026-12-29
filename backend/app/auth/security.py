@@ -71,7 +71,7 @@ def aware(dt: datetime | None) -> datetime | None:
 
 # ------------------------------------------------------------------------------ access policy
 # Default deny for changes: any non-GET request not listed below requires ADMIN.
-PUBLIC = {("GET", "/api/health"), ("GET", "/api/auth/status"), ("POST", "/api/auth/login"),
+PUBLIC = {("GET", "/api/health"), ("GET", "/api/health/ready"), ("GET", "/api/auth/status"), ("POST", "/api/auth/login"),
           ("POST", "/api/auth/signup"), ("GET", "/docs"), ("GET", "/openapi.json"), ("GET", "/redoc"),
           ("GET", "/docs/oauth2-redirect")}
 
