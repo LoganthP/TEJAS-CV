@@ -207,40 +207,85 @@ def create_scenario_job(session: Session, name: str):
 BACKUPS = settings.home / "demo_tamper_backups.json"
 
 
-def _backups() -> dict:
+def _recover_demo_originals(db: Session, backups: dict) -> None:
+    """Legacy workers kept backups in /tmp. Only offer exact, hash-matching demo originals."""
+    from ..core.hashing import sha256_json
+    from ..database import Job
+
+    for block in db.query(AuditBlock).filter_by(event_type="ASSURANCE_DECISION"):
+        if block.payload.get("tampered_note") != "edited directly in the database":
+            continue
+        job = db.get(Job, block.subject)
+        if not job or not job.decision:
+            continue
+        original = dict(block.payload)
+        original.pop("tampered_note")
+        original["decision"] = job.decision
+        if sha256_json(original) == block.payload_hash:
+            backups["audit"].setdefault(str(block.index), original)
+
+    records = db.query(InferenceRecord).join(Asset, Asset.id == InferenceRecord.model_asset_id)
+    for record in records.filter(Asset.name == "aerial-landcover (edge node 7)"):
+        output = record.output
+        if output.get("confidence") != 0.99 or sha256_json(output) == record.output_hash:
+            continue
+        probs = output.get("probabilities") or {}
+        if probs:
+            label = max(probs, key=probs.get)
+            original = dict(output, top_class=label, confidence=probs[label])
+            if sha256_json(original) == record.output_hash:
+                backups["inference"].setdefault(record.id, original)
+
+
+def _backups(db: Session, recover=False) -> dict:
+    if settings.on_vercel and db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy import text
+        db.execute(text("SELECT pg_advisory_xact_lock(74219006)"))
+        value = db.scalar(text("SELECT value FROM tejas_meta WHERE key='demo_backups_v1'"))
+        backups = json.loads(value) if value else {"audit": {}, "inference": {}}
+        if recover:
+            _recover_demo_originals(db, backups)
+        return backups
     return json.loads(BACKUPS.read_text()) if BACKUPS.exists() else {"audit": {}, "inference": {}}
 
 
-def _save_backups(b: dict) -> None:
+def _save_backups(db: Session, b: dict) -> None:
+    if settings.on_vercel and db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy import text
+        db.execute(text("INSERT INTO tejas_meta (key,value) VALUES ('demo_backups_v1',:v) "
+                        "ON CONFLICT (key) DO UPDATE SET value=excluded.value"), {"v": json.dumps(b)})
+        return
     BACKUPS.write_text(json.dumps(b, indent=1))
 
 
 def list_demo_tampers() -> dict:
-    b = _backups()
+    from ..database import SessionLocal
+    with SessionLocal() as db:
+        b = _backups(db, recover=True)
     return {"audit_blocks": sorted(int(k) for k in b["audit"]), "inference_records": sorted(b["inference"])}
 
 
 def restore_audit_block(session: Session, index: int) -> dict:
-    b = _backups()
+    b = _backups(session, recover=True)
     orig = b["audit"].pop(str(index), None)
     if orig is None:
         raise KeyError(index)
     blk = session.get(AuditBlock, index)
     blk.payload = orig
+    _save_backups(session, b)
     session.commit()
-    _save_backups(b)
     return {"index": index, "restored": True}
 
 
 def restore_inference(session: Session, record_id: str) -> dict:
-    b = _backups()
+    b = _backups(session, recover=True)
     orig = b["inference"].pop(record_id, None)
     if orig is None:
         raise KeyError(record_id)
     r = session.get(InferenceRecord, record_id)
     r.output = orig
+    _save_backups(session, b)
     session.commit()
-    _save_backups(b)
     return {"record_id": record_id, "restored": True}
 
 
@@ -249,9 +294,9 @@ def tamper_inference(session: Session, record_id: str) -> dict:
     if r is None:
         raise KeyError(record_id)
     before = dict(r.output)
-    bk = _backups()
+    bk = _backups(session)
     bk["inference"].setdefault(record_id, before)
-    _save_backups(bk)
+    _save_backups(session, bk)
     classes = list(before.get("probabilities", {}))
     new_cls = next((c for c in classes if c != before.get("top_class")), "unknown")
     r.output = {**before, "top_class": new_cls, "confidence": 0.99}
@@ -264,9 +309,9 @@ def tamper_audit_block(session: Session, index: int) -> dict:
     if b is None or index == 0:
         raise KeyError(index)
     payload = dict(b.payload)
-    bk = _backups()
+    bk = _backups(session)
     bk["audit"].setdefault(str(index), dict(b.payload))
-    _save_backups(bk)
+    _save_backups(session, bk)
     if "decision" in payload:
         payload["decision"] = "ACCEPT"
     payload["tampered_note"] = "edited directly in the database"

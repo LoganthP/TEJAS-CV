@@ -593,9 +593,16 @@ export const AttackLab: React.FC = () => {
     }
   };
 
+  useEffect(() => () => setRunnerActive(false, null), [setRunnerActive]);
+
   // Orchestrator Effect for sequential runner
   useEffect(() => {
     if (!isRunnerActive) return;
+    // Never modify a live audit block just because an automatic sequence advanced.
+    if (targetStep === 6) {
+      setRunnerActive(false, null);
+      return;
+    }
 
     let active = true;
 
@@ -664,7 +671,7 @@ export const AttackLab: React.FC = () => {
       if (verify.valid) {
         setRestoreStatus("SYSTEM SECURE");
       } else {
-        setRestoreStatus("Ledger restored with warnings (verification returned invalid)");
+        setRestoreStatus("Ledger verification failed. The chain is still compromised.");
       }
       queryClient.invalidateQueries();
     } catch (e: any) {
@@ -934,7 +941,9 @@ export const AttackLab: React.FC = () => {
                   if (isRunnerActive) {
                     setRunnerActive(false, null);
                   } else {
-                    executeStep(targetStep);
+                    if (targetStep !== 6 || window.confirm("This demo edits a real audit block. Restore demo edits immediately afterwards. Continue?")) {
+                      executeStep(targetStep);
+                    }
                   }
                 }}
                 disabled={!canWrite || (!isRunnerActive && isRunningTarget)}
