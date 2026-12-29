@@ -114,7 +114,7 @@ export const getProvenanceGraph = (jobId: string) =>
 // Attack Lab
 export const bootstrapLab = (force = false) =>
   request<Record<string, any>>(`/api/demo/bootstrap${force ? "?force=true" : ""}`, {
-    method: "POST",
+    method: "POST", timeoutMs: 180_000,
   });
 
 export const getScenarios = () =>
@@ -123,7 +123,7 @@ export const getScenarios = () =>
 export const runScenario = (name: string) =>
   request<{ job: Job; scenario: Scenario; websocket: string; [key: string]: any }>(
     `/api/demo/scenarios/${encodeURIComponent(name)}`,
-    { method: "POST" }
+    { method: "POST", timeoutMs: 180_000 }
   );
 
 export const tamperInference = (recordId: string) =>

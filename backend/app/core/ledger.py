@@ -36,9 +36,10 @@ def append_block(session: Session, event_type: str, subject: str, payload: dict[
     from .actor import current_actor
     if "actor" not in payload and event_type != "GENESIS":
         payload = {**payload, "actor": current_actor()}    # who did it, sealed with the block
+    # Acquire the database lock first. A single transaction can append many blocks.
+    if session.get_bind().dialect.name == "postgresql":
+        session.execute(text("SELECT pg_advisory_xact_lock(74219003)"))
     with _lock:
-        if session.get_bind().dialect.name == "postgresql":
-            session.execute(text("SELECT pg_advisory_xact_lock(74219003)"))
         last = session.query(AuditBlock).order_by(AuditBlock.index.desc()).first()
         payload_hash = sha256_json(payload)
         leaves = leaves or [payload_hash]

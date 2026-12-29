@@ -89,7 +89,7 @@ export const AttackLab: React.FC = () => {
   const storageTargetKey = `tejas_attack_lab_target_${baselineKey}`;
 
   const [stepProgress, setStepProgress] = useState<Record<number, {
-    status: "pending" | "next" | "running" | "done-pass" | "done-mismatch";
+    status: "pending" | "next" | "running" | "done-pass" | "done-mismatch" | "failed";
     job_id?: string;
     decision?: string;
     risk_score?: number;
@@ -98,7 +98,9 @@ export const AttackLab: React.FC = () => {
   }>>(() => {
     try {
       const raw = sessionStorage.getItem(`tejas_attack_lab_progress_${bootstrapData?.baseline || "default"}`);
-      if (raw) return JSON.parse(raw);
+      if (raw) return JSON.parse(raw, (_key, item) =>
+          item?.status === "done-mismatch" && /^(Error:|Job failed:)/.test(item.mismatchInfo ?? "")
+            ? { ...item, status: "failed" } : item);
     } catch {}
     return {
       1: { status: "next" },
@@ -129,7 +131,9 @@ export const AttackLab: React.FC = () => {
     try {
       const raw = sessionStorage.getItem(storageProgressKey);
       if (raw) {
-        setStepProgress(JSON.parse(raw));
+        setStepProgress(JSON.parse(raw, (_key, item) =>
+          item?.status === "done-mismatch" && /^(Error:|Job failed:)/.test(item.mismatchInfo ?? "")
+            ? { ...item, status: "failed" } : item));
       }
       const rawTarget = sessionStorage.getItem(storageTargetKey);
       if (rawTarget) {
@@ -172,7 +176,7 @@ export const AttackLab: React.FC = () => {
               updated = true;
             } else if (j.status === "FAILED") {
               copy[i] = {
-                status: "done-mismatch",
+                status: "failed",
                 job_id: j.id,
                 mismatchInfo: `Job failed: ${j.error || "unknown"}`,
               };
@@ -490,6 +494,9 @@ export const AttackLab: React.FC = () => {
           }
         }
 
+        if (!finishedJob || finishedJob.status === "FAILED") {
+          throw new Error(finishedJob?.error || "Job did not finish. Check the job before retrying.");
+        }
         const isPass = finishedJob?.status === "COMPLETED" && finishedJob.decision === stepDef.expect;
         const resultChip = finishedJob?.decision
           ? `${finishedJob.decision} · risk ${finishedJob.risk_score ?? 0}`
@@ -568,12 +575,13 @@ export const AttackLab: React.FC = () => {
 
       queryClient.invalidateQueries();
     } catch (e: any) {
+      setRunnerActive(false, null);
       console.error("Failed to execute step", e);
       setStepProgress((prev) => {
         const updated = {
           ...prev,
           [stepNum]: {
-            status: "done-mismatch" as const,
+            status: "failed" as const,
             mismatchInfo: `Error: ${e.message}`,
           },
         };
@@ -667,6 +675,7 @@ export const AttackLab: React.FC = () => {
     }
   };
 
+  const failedTarget = stepProgress[targetStep]?.status === "failed";
   const completedCount = STEP_DEFINITIONS.filter(
     (s) =>
       stepProgress[s.num]?.status === "done-pass" || stepProgress[s.num]?.status === "done-mismatch"
@@ -779,7 +788,7 @@ export const AttackLab: React.FC = () => {
             const rec = stepProgress[s.num] || { status: s.num === 1 ? "next" : "pending" };
             const isRunning = rec.status === "running";
             const isPass = rec.status === "done-pass";
-            const isMismatch = rec.status === "done-mismatch";
+            const isMismatch = rec.status === "done-mismatch" || rec.status === "failed";
             const isPending = !isPass && !isMismatch && !isRunning && !isTarget;
 
             // Visuals:
@@ -904,6 +913,11 @@ export const AttackLab: React.FC = () => {
           })}
         </div>
 
+        {failedTarget && (
+          <p role="alert" className="mt-3 text-sm text-amber-300 break-words">
+            Step {targetStep} stopped. {stepProgress[targetStep]?.mismatchInfo} Retry this step to continue.
+          </p>
+        )}
         {/* Current Target & Action Button */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-white/5 text-xs font-mono">
           <div className="flex items-center gap-2">
@@ -940,7 +954,7 @@ export const AttackLab: React.FC = () => {
                 ) : (
                   <>
                     <span>
-                      Execute Step {targetStep}: {currentTargetDef.title} →
+                      {failedTarget ? "Retry" : "Execute"} Step {targetStep}: {currentTargetDef.title} →
                     </span>
                     {!canWrite && <Lock className="w-3.5 h-3.5 text-slate-400" />}
                   </>

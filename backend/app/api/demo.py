@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from ..config import settings
 from ..core.ledger import ensure_genesis
 from ..database import SessionLocal, get_db
 from ..orchestrator.pipeline import submit_job
@@ -29,7 +30,14 @@ def run_scenario(name: str, db: Session = Depends(get_db)):
         job, extra = D.create_scenario_job(db, name)
     except KeyError as exc:
         raise HTTPException(404, f"unknown scenario; choose from {list(D.SCENARIOS)}") from exc
-    submit_job(job.id)
+    if settings.on_vercel:
+        # Serverless workers may freeze background threads after returning a response.
+        from ..orchestrator.pipeline import run_job
+        db.commit()
+        run_job(job.id)
+        db.refresh(job)
+    else:
+        submit_job(job.id)
     return {"job": S.job(job), "scenario": D.SCENARIOS[name], "websocket": f"/ws/jobs/{job.id}", **extra}
 
 
@@ -80,6 +88,8 @@ def restore_inference(record_id: str, db: Session = Depends(get_db)):
 
 @router.post("/reset", summary="Wipe all state (demo only)")
 def reset():
+    if settings.on_vercel:
+        raise HTTPException(409, "Full reset is disabled on Vercel to protect accounts. Use Initialise Attack Lab instead.")
     D.reset()
     with SessionLocal() as db:
         ensure_genesis(db)

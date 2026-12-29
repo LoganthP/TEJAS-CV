@@ -43,9 +43,78 @@ def load_state() -> dict | None:
 _BOOT_LOCK = threading.Lock()
 
 
+def _snapshot(db: Session, state: dict) -> str:
+    """Package only generated public assets. Never copy contributor or platform keys."""
+    import base64
+    import io
+    import zipfile
+    from ..database import Baseline
+
+    paths = [Path(db.get(Asset, uid).path) for group in ("datasets", "models")
+             for uid in state[group].values()]
+    paths.append(Path(db.get(Baseline, state["baseline"]).path))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        archive.writestr("state.json", json.dumps(state))
+        for root in paths:
+            for path in root.rglob("*") if root.is_dir() else [root]:
+                if path.is_file():
+                    archive.write(path, path.resolve().relative_to(settings.home).as_posix())
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _restore_snapshot(blob: str) -> dict:
+    import base64
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(blob))) as archive:
+        state = json.loads(archive.read("state.json"))
+        for item in archive.infolist():
+            if item.filename == "state.json":
+                continue
+            path = (settings.home / item.filename).resolve()
+            if not any(path.is_relative_to(root) for root in
+                       (settings.datasets_dir, settings.models_dir, settings.baselines_dir)):
+                raise ValueError("Invalid lab asset path")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".restoring")
+            tmp.write_bytes(archive.read(item))
+            tmp.replace(path)
+    return state
+
+
+def _cloud_lab() -> dict:
+    # Serialize cold starts across instances. Registration helpers commit internally,
+    # so bind them to an external transaction that alone can publish the whole lab.
+    from sqlalchemy import text
+
+    with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(74219005)"))
+        blob = conn.scalar(text("SELECT value FROM tejas_meta WHERE key='lab_assets_v1'"))
+        if blob is None:
+            with Session(bind=conn, expire_on_commit=False, join_transaction_mode="rollback_only") as db:
+                state = _bootstrap_locked(db, cloud=True)
+                blob = _snapshot(db, state)
+                conn.execute(text("INSERT INTO tejas_meta (key,value) VALUES ('lab_assets_v1', :data)"),
+                             {"data": blob})
+                return state
+    return _restore_snapshot(blob)
+
+
 def bootstrap(session: Session, force: bool = False) -> dict:
     """Idempotent and thread-safe: concurrent requests (several scenario buttons, React
     StrictMode double effects) wait for ONE build instead of deleting each other's files."""
+    if settings.on_vercel and engine.dialect.name == "postgresql":
+        with _BOOT_LOCK:
+            state = load_state()
+            if state and state.get("shared_lab_v1") and not force:
+                return state
+            state = _cloud_lab()
+            tmp = STATE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state))
+            tmp.replace(STATE)
+            return state
     st = load_state()
     if st and not force:
         return st
@@ -56,24 +125,41 @@ def bootstrap(session: Session, force: bool = False) -> dict:
         return _bootstrap_locked(session)
 
 
-def _bootstrap_locked(session: Session) -> dict:
+def _bootstrap_locked(session: Session, cloud: bool = False) -> dict:
     gen = synth.generate_all(settings.demo_dir)
     keys, meta = gen["contributor_keys"], gen["model_meta"]
+    # Older installations may already have these names with unrelated public keys.
+    suffix = "-shared-v1" if cloud else ""
+    trusted = TRUSTED_NAME + suffix
+    if cloud:
+        for folder in gen["datasets"].values():
+            manifest = Path(folder) / "manifest.json"
+            obj = json.loads(manifest.read_bytes())
+            signer = obj["created_by"]
+            obj["created_by"] += suffix
+            for entry in obj["files"]:
+                entry["contributor"] += suffix
+            manifest.write_bytes(json.dumps(obj, indent=1).encode())
+            manifest.with_suffix(".sig").write_text(sign_with(keys[signer], manifest.read_bytes()))
     for c in synth.CONTRIBUTORS:
-        register_contributor(session, c, gen["contributor_public_keys"][c], organisation="demo")
-    ds = {k: register_dataset(session, Path(p), k.replace("_", " "), "lab-alpha").id
+        register_contributor(session, c + suffix, gen["contributor_public_keys"][c], organisation="demo")
+    ds = {k: register_dataset(session, Path(p), k.replace("_", " "), "lab-alpha" + suffix).id
           for k, p in gen["datasets"].items()}
     def model(key, name, who):
         p = Path(gen["models"][key])
         from ..core.hashing import sha256_file
-        return register_model(session, p, name, who, meta, sign_with(keys[who], sha256_file(p))).id
+        return register_model(session, p, name, who + suffix, meta, sign_with(keys[who], sha256_file(p))).id
     models = {"clean": model("clean", "aerial-landcover (approved)", "lab-alpha"),
               "backdoored": model("backdoored", "aerial-landcover (vendor update)", "vendor-charlie"),
               "tampered": model("tampered", "aerial-landcover (patched)", "lab-bravo")}
-    register_trusted_model(session, session.get(Asset, models["clean"]), TRUSTED_NAME)
+    register_trusted_model(session, session.get(Asset, models["clean"]), trusted)
     bl = build_baseline(session, session.get(Asset, ds["reference"]), "Reference: clear-weather aerial")
-    st = {"datasets": ds, "models": models, "baseline": bl.id, "trusted_model": TRUSTED_NAME,
+    st = {"datasets": ds, "models": models, "baseline": bl.id, "trusted_model": trusted,
           "contributor_private_keys": keys, "scenarios": SCENARIOS}
+    if cloud:
+        del st["contributor_private_keys"]
+        st["shared_lab_v1"] = True
+        return st
     tmp = STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(st, indent=2))
     tmp.replace(STATE)             # atomic: readers never see a half-written state file
@@ -100,7 +186,7 @@ def create_scenario_job(session: Session, name: str):
         spec = {"dataset_id": d["drift_batch"], "model_id": m["clean"]}
     else:  # inference-tamper: produce real inferences on a dedicated edge copy, then alter one
         edge = session.get(Asset, m["clean"])
-        edge_id = register_model(session, Path(edge.path), "aerial-landcover (edge node 7)", "lab-alpha",
+        edge_id = register_model(session, Path(edge.path), "aerial-landcover (edge node 7)", edge.contributor,
                                  edge.meta.get("adapter_meta"), edge.signature).id
         imgs = sorted(Path(session.get(Asset, d["clean_batch"]).path).rglob("*.png"))[:: 37][:5]
         recs = [run_inference(session, session.get(Asset, edge_id), p.read_bytes(), p.name) for p in imgs]
