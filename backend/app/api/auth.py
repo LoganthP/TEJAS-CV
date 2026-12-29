@@ -12,6 +12,8 @@ creates a pending request; an administrator must approve it and assign a role.
 from __future__ import annotations
 
 import re
+import os
+import secrets
 from datetime import timedelta
 from typing import Literal, Optional
 
@@ -44,6 +46,7 @@ def _validate_email(val: Optional[str]) -> str | None:
 
 
 class SignupIn(BaseModel):
+    setup_code: Optional[str] = Field(default=None, repr=False, exclude=True)
     username: str = Field(..., examples=["analyst.priya"])
     password: str
     display_name: str = ""
@@ -185,6 +188,13 @@ def signup(body: SignupIn, db: Session = Depends(get_db)):
 
     _validate(db, body)
     first = db.query(User).count() == 0
+
+    if first and settings.on_vercel:
+        expected = os.environ.get('TEJAS_SETUP_CODE', '').strip()
+        if len(expected) < 32:
+            raise HTTPException(503, 'Administrator setup is not configured.')
+        if not secrets.compare_digest((body.setup_code or '').encode(), expected.encode()):
+            raise HTTPException(403, 'Enter the administrator setup code from the project owner.')
 
     if first:
         u = User(

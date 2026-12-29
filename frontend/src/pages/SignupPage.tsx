@@ -6,6 +6,7 @@ import { useAuth } from "../hooks/useAuth";
 import { clearAuthToken } from "../api/client";
 
 export const SignupPage: React.FC = () => {
+  const [setupCode, setSetupCode] = useState("");
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
@@ -57,6 +58,7 @@ export const SignupPage: React.FC = () => {
     
     try {
       const res = await signup({
+        setup_code: isSetup ? setupCode.trim() : undefined,
         username: username.trim(),
         password,
         display_name: displayName.trim(),
@@ -159,6 +161,16 @@ export const SignupPage: React.FC = () => {
               disabled={loading}
             />
           </div>
+
+          {isSetup && (
+            <label className="block text-xs font-mono text-slate-400">
+              Administrator setup code
+              <input type="password" autoComplete="off" value={setupCode}
+                onChange={event => setSetupCode(event.target.value)}
+                placeholder="Required on Vercel"
+                className="mt-1 block w-full rounded-lg border border-white/15 bg-black/40 p-3 text-white" />
+            </label>
+          )}
 
           {/* Requested Role cards - hidden in setup mode */}
           {!isSetup && (
