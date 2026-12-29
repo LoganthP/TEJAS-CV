@@ -295,6 +295,18 @@ tejas-cv/
 
 ---
 
+## 🔐 Demo Credentials
+
+Use the following default credentials to log in and test the application:
+
+| Role | Username | Password |
+| :--- | :--- | :--- |
+| **Admin** | `Loganth` | `admin@123456789` |
+
+> **Note:** Replace these default credentials with secure values in a production environment.
+
+---
+
 ## 7. Getting Started
 
 > ⚠️ **A fresh clone contains code only.** The datasets, models, database and signing keys live in `backend/data/`, which is not stored in git. Follow step 7.4 below and **[Section 8](#8-data-setup-and-ingestion)** to create the data. The minimum is one command: `python scripts/run_demo.py clean`.
