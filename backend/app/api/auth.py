@@ -16,6 +16,7 @@ from datetime import timedelta
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -222,9 +223,34 @@ def signup(body: SignupIn, db: Session = Depends(get_db)):
         return {"user": public_user(u), "setup_admin": False, "pending": True}
 
 
+def _lockout_response(locked_until_dt, newly_locked: bool = False) -> JSONResponse:
+    lock_utc = aware(locked_until_dt)
+    remaining = max(1, int((lock_utc - now()).total_seconds() + 0.999))
+    mins = max(1, (remaining + 59) // 60)
+    detail = (
+        f"too many failed attempts; locked for {LOCK_MINUTES} minutes"
+        if newly_locked
+        else f"too many failed attempts; try again in {mins} minute(s)"
+    )
+    return JSONResponse(
+        status_code=423,
+        content={
+            "detail": detail,
+            "code": "account_locked",
+            "locked_until": lock_utc.isoformat(),
+            "retry_after_seconds": remaining,
+        },
+        headers={"Retry-After": str(remaining)},
+    )
+
+
+def _is_https(request: Request) -> bool:
+    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").startswith("https")
+
+
 @router.post("/login", summary="Log in; sets an HttpOnly session cookie and returns a bearer token")
 def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
-    u = db.query(User).filter(User.username.ilike(body.username)).first()
+    u = db.query(User).filter(User.username.ilike(body.username.strip())).first()
     generic = HTTPException(401, "invalid username or password")
     if u is None:
         verify_password(body.password, hash_password("timing-equaliser-1"))   # same cost as a real check
@@ -240,8 +266,7 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
         raise HTTPException(403, msg)
 
     if u.locked_until and aware(u.locked_until) > now():
-        mins = max(1, int((aware(u.locked_until) - now()).total_seconds() // 60) + 1)
-        raise HTTPException(423, f"too many failed attempts; try again in {mins} minute(s)")
+        return _lockout_response(u.locked_until, newly_locked=False)
     if not verify_password(body.password, u.password_hash):
         u.failed_logins += 1
         if u.failed_logins >= MAX_FAILED:
@@ -250,15 +275,14 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
             db.commit()
             with acting_as(u.username):
                 append_block(db, "ACCOUNT_LOCKED", u.id, {"user_id": u.id, "reason": f"{MAX_FAILED} failed logins"})
-            raise HTTPException(423, f"too many failed attempts; locked for {LOCK_MINUTES} minutes")
+            return _lockout_response(u.locked_until, newly_locked=True)
         db.commit()
         raise generic
     u.failed_logins, u.locked_until, u.last_login_at = 0, None, now()
     tok, h = new_token()
     db.add(AuthSession(token_sha256=h, user_id=u.id, expires_at=expiry()))
     db.commit()
-    https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").startswith("https")
-    response.set_cookie(COOKIE, tok, httponly=True, secure=https,
+    response.set_cookie(COOKIE, tok, httponly=True, secure=_is_https(request),
                         samesite="strict", max_age=SESSION_HOURS * 3600, path="/")
     return {"token": tok, "expires_in": SESSION_HOURS * 3600, "user": public_user(u)}
 
@@ -268,17 +292,22 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
     from ..auth.middleware import _token
     tok = _token(request.scope)
     if tok:
-        s = db.get(AuthSession, token_hash(tok))
-        if s:
-            s.revoked = True
-            db.commit()
-    response.delete_cookie(COOKIE, path="/")
+        try:
+            s = db.get(AuthSession, token_hash(tok))
+            if s:
+                s.revoked = True
+                db.commit()
+        except Exception:
+            db.rollback()
+    response.delete_cookie(COOKIE, path="/", httponly=True, secure=_is_https(request), samesite="strict")
     return {"ok": True}
 
 
 @router.get("/me")
 def me(request: Request, db: Session = Depends(get_db)):
     u = db.get(User, current_user(request)["id"])
+    if u is None or u.disabled or (getattr(u, "status", "active") or "active") != "active":
+        raise HTTPException(401, "login required")
     return public_user(u)
 
 

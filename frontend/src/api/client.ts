@@ -90,48 +90,73 @@ export async function request<T>(
     headers.set("Content-Type", "application/json");
   }
 
-  // Timeout controller (30 mins for file uploads, 30s default)
-  const timeoutMs = options.timeoutMs ?? (options.body instanceof FormData ? 1_800_000 :
-    normEndpoint.startsWith("/api/auth/") ? 60_000 : 30_000);
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => {
-    controller.abort(new Error(`Request timeout after ${timeoutMs / 1000}s`));
-  }, timeoutMs);
+  const method = (options.method || "GET").toUpperCase();
+  const isSafeMethod = method === "GET" || method === "HEAD";
+  const maxRetries = isSafeMethod ? 2 : 0;
 
-  // If user provided a signal, link it
-  if (options.signal) {
-    options.signal.addEventListener("abort", () => {
-      controller.abort();
-    });
-  }
+  let response!: Response;
+  let lastNetworkErr: ApiError | null = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    // Timeout controller (30 mins for file uploads, 30s default)
+    const timeoutMs = options.timeoutMs ?? (options.body instanceof FormData ? 1_800_000 :
+      normEndpoint.startsWith("/api/auth/") ? 60_000 : 30_000);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      controller.abort(new Error(`Request timeout after ${timeoutMs / 1000}s`));
+    }, timeoutMs);
 
-  const startTime = performance.now();
-  inFlightCount++;
-  notifyMetricsListeners();
-
-  let response: Response;
-  try {
-    try {
-      response = await fetch(primaryUrl, {
-        ...options,
-        signal: controller.signal,
-        credentials: "include",
-        headers,
-      });
-    } catch (initialErr: any) {
-      if (initialErr?.name === "AbortError" || controller.signal.aborted) {
-        throw new ApiError(504, `Request timed out after ${timeoutMs / 1000}s`);
+    // If user provided a signal, link it
+    const onAbort = () => controller.abort();
+    if (options.signal) {
+      if (options.signal.aborted) {
+        clearTimeout(timeoutId);
+        throw new ApiError(504, "Request cancelled.");
       }
-
-      throw new ApiError(0, initialErr?.message || "Assurance Core Offline / Network Error");
+      options.signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    lastLatencyMs = Math.round(performance.now() - startTime);
-  } finally {
-    clearTimeout(timeoutId);
-    inFlightCount = Math.max(0, inFlightCount - 1);
+    const startTime = performance.now();
+    inFlightCount++;
     notifyMetricsListeners();
+
+    try {
+      try {
+        response = await fetch(primaryUrl, {
+          ...options,
+          signal: controller.signal,
+          credentials: "include",
+          headers,
+        });
+      } catch (initialErr: any) {
+        if (initialErr?.name === "AbortError" || controller.signal.aborted) {
+          lastNetworkErr = new ApiError(504, `Request timed out after ${timeoutMs / 1000}s`);
+        } else {
+          lastNetworkErr = new ApiError(0, initialErr?.message || "Assurance Core Offline / Network Error");
+        }
+        if (attempt < maxRetries && !options.signal?.aborted) {
+          await new Promise((r) => setTimeout(r, Math.min(400 * 2 ** attempt, 2000)));
+          continue;
+        }
+        throw lastNetworkErr;
+      }
+
+      lastLatencyMs = Math.round(performance.now() - startTime);
+      lastNetworkErr = null;
+      if (attempt < maxRetries && (response.status === 502 || response.status === 503 || response.status === 504)) {
+        await new Promise((r) => setTimeout(r, Math.min(400 * 2 ** attempt, 2000)));
+        continue;
+      }
+      break;
+    } finally {
+      clearTimeout(timeoutId);
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
+      inFlightCount = Math.max(0, inFlightCount - 1);
+      notifyMetricsListeners();
+    }
   }
+  if (lastNetworkErr) throw lastNetworkErr;
 
   if (!response.ok) {
     if (response.status === 401 && token && token === getAuthToken() &&

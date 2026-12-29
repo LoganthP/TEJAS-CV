@@ -135,3 +135,82 @@ def test_existing_database_migrates_and_preserves_user_records(tmp_path, monkeyp
         assert tuple(row) == ("existing-user", "client", "pending")
         assert "reviewed_at" in {col["name"] for col in inspect(conn).get_columns("users")}
     engine.dispose()
+
+
+def test_vercel_production_refuses_sqlite_fallback(monkeypatch):
+    from types import SimpleNamespace
+    from app import main
+
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.setattr(main, "engine", SimpleNamespace(dialect=SimpleNamespace(name="sqlite")))
+    with pytest.raises(RuntimeError, match="SQLite"):
+        with TestClient(app):
+            pass
+
+
+def test_auth_middleware_returns_503_on_database_error(monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from app.auth import middleware
+
+    def _boom(_token):
+        raise OperationalError("SELECT 1", {}, Exception("connection reset"))
+
+    monkeypatch.setattr(settings, "auth_required", True)
+    monkeypatch.setattr(middleware, "lookup_user", _boom)
+    with TestClient(app) as client:
+        r = client.get("/api/auth/me", headers={"Authorization": "Bearer valid-looking-token"})
+        assert r.status_code == 503
+        assert r.json()["code"] == "db_unavailable"
+
+
+def test_readiness_endpoint_reports_db_connectivity(monkeypatch):
+    from app import main
+
+    with TestClient(app) as client:
+        r = client.get("/api/health/ready")
+        assert r.status_code == 200
+        assert r.json()["db_connected"] is True
+
+    monkeypatch.setattr(main, "check_db_ready", lambda: (False, "postgresql", "OperationalError"))
+    with TestClient(app) as client:
+        r = client.get("/api/health/ready")
+        assert r.status_code == 503
+        assert r.json()["db_connected"] is False
+        assert r.json()["error_type"] == "OperationalError"
+
+
+def test_lockout_response_includes_retry_after_and_locked_until(monkeypatch):
+    from app.auth.security import MAX_FAILED, hash_password
+    from app.database import AuthSession, SessionLocal, User
+
+    monkeypatch.setattr(settings, "auth_required", True)
+    with TestClient(app) as client:
+        with SessionLocal() as db:
+            u = User(
+                username="lockout.timer.test",
+                display_name="Lockout Timer",
+                role="client",
+                status="active",
+                password_hash=hash_password("Valid-pass-2026"),
+            )
+            db.add(u)
+            db.commit()
+            uid = u.id
+        try:
+            for i in range(MAX_FAILED):
+                r = client.post("/api/auth/login", json={"username": "lockout.timer.test", "password": "wrong"})
+                if i < MAX_FAILED - 1:
+                    assert r.status_code == 401
+                else:
+                    assert r.status_code == 423
+                    body = r.json()
+                    assert body["code"] == "account_locked"
+                    assert "locked_until" in body
+                    assert body["retry_after_seconds"] > 0
+                    assert int(r.headers["retry-after"]) == body["retry_after_seconds"]
+        finally:
+            with SessionLocal() as db:
+                db.query(AuthSession).filter_by(user_id=uid).delete()
+                db.query(User).filter_by(id=uid).delete()
+                db.commit()

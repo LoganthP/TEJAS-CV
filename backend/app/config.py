@@ -44,6 +44,7 @@ class Settings:
         self.db_url = (
             os.environ.get("TEJAS_DB_URL")
             or os.environ.get("DATABASE_URL")
+            or os.environ.get("DATABASE_POSTGRES_URL")
             or os.environ.get("POSTGRES_URL")
             or f"sqlite:///{self.home / 'tejas.db'}"
         ).strip()
@@ -51,9 +52,12 @@ class Settings:
         if key.startswith("TEJAS_PLATFORM_PRIVATE_KEY="):      # whole line pasted from the key file
             key = key.split("=", 1)[1].strip(" \t\r\n\"'")
         self.platform_private_key = key or None
-        self.db_pool_size = _env_int("TEJAS_DB_POOL_SIZE", 3)
-        self.db_max_overflow = _env_int("TEJAS_DB_MAX_OVERFLOW", 5)
         self.on_vercel = os.environ.get("VERCEL") == "1"
+        self.vercel_env = os.environ.get("VERCEL_ENV", "")
+        default_pool_size = 2 if self.on_vercel else 3
+        default_max_overflow = 3 if self.on_vercel else 5
+        self.db_pool_size = _env_int("TEJAS_DB_POOL_SIZE", default_pool_size)
+        self.db_max_overflow = _env_int("TEJAS_DB_MAX_OVERFLOW", default_max_overflow)
 
         # Feature extraction. "auto" uses DINOv2 when a local checkout + weights are
         # configured, otherwise falls back to the built-in handcrafted embedder.

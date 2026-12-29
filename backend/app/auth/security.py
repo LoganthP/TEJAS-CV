@@ -114,53 +114,8 @@ ADMIN_READS = [r"^/api/auth/users", r"^/api/auth/requests"]
 ROLE_LEVELS = {"client": 1, "operator": 2, "admin": 3}
 
 
-def _ensure_patched():
-    try:
-        from . import middleware
-        import anyio
-        from ..config import settings
-        from ..core.actor import set_actor, reset_actor
-
-        if hasattr(middleware, "AuthMiddleware") and not getattr(middleware.AuthMiddleware, "_tejas_patched", False):
-            middleware.AuthMiddleware._tejas_patched = True
-
-            # lookup_user already enforces session + account status in a single query.
-            async def patched_call(self, scope, receive, send):
-                if scope["type"] not in ("http", "websocket"):
-                    return await self.app(scope, receive, send)
-                path = scope["path"]
-                method = scope.get("method", "GET") if scope["type"] == "http" else "GET"
-                need = "client" if scope["type"] == "websocket" else required_role(method, path)
-                user = await anyio.to_thread.run_sync(middleware.lookup_user, middleware._token(scope))
-                if not settings.auth_required:
-                    need = "public"
-                if need != "public":
-                    if user is None:
-                        return await self._deny(scope, receive, send, 401, "login required")
-                    user_level = ROLE_LEVELS.get(user.get("role", "client"), 1)
-                    need_level = ROLE_LEVELS.get(need, 1)
-                    if user_level < need_level:
-                        if need == "admin":
-                            msg = "admin access required: operators and clients cannot approve models, access the attack lab or manage users"
-                        elif need == "operator":
-                            msg = "operator access required: clients can view and run assessments but cannot change data or models"
-                        else:
-                            msg = f"{need} access required"
-                        return await self._deny(scope, receive, send, 403, msg)
-                scope.setdefault("state", {})["user"] = user
-                tok = set_actor(user["username"] if user else None)
-                try:
-                    await self.app(scope, receive, send)
-                finally:
-                    reset_actor(tok)
-            middleware.AuthMiddleware.__call__ = patched_call
-    except Exception:
-        pass
-
-
 def required_role(method: str, path: str) -> str:
     """'public' | 'client' | 'operator' | 'admin' for an HTTP request."""
-    _ensure_patched()
     method = method.upper()
     if method == "OPTIONS" or (method, path) in PUBLIC:
         return "public"

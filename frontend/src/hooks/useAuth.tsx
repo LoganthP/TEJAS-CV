@@ -1,9 +1,10 @@
 import React, { createContext, useContext, useEffect } from "react";
+import { useNavigate } from "react-router-dom";
 import { logout as apiLogout } from "../api/endpoints";
 import { loadSession } from "../api/session";
 import { MeResponse, Permissions, User } from "../types/api";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { clearAuthToken, getAuthToken } from "../api/client";
+import { AUTH_TOKEN_KEY, clearAuthToken, getAuthToken } from "../api/client";
 
 function clearAttackLabSession() {
   Object.keys(sessionStorage).forEach((key) => {
@@ -29,6 +30,7 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
 
   const { data, isLoading, isError, error, refetch } = useQuery<MeResponse>({
     queryKey: ["authMe"],
@@ -53,9 +55,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         void refetch({ cancelRefetch: false });
       }
     };
+    const syncAcrossTabs = (event: StorageEvent) => {
+      if (event.key !== AUTH_TOKEN_KEY) return;
+      if (!event.newValue) {
+        clearAttackLabSession();
+        queryClient.setQueryData(["authMe"], null);
+        queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== "authMe" });
+      } else if (event.newValue !== event.oldValue) {
+        void refetch({ cancelRefetch: true });
+      }
+    };
     window.addEventListener("tejas:auth-check", checkSession);
-    return () => window.removeEventListener("tejas:auth-check", checkSession);
-  }, [refetch]);
+    window.addEventListener("storage", syncAcrossTabs);
+    return () => {
+      window.removeEventListener("tejas:auth-check", checkSession);
+      window.removeEventListener("storage", syncAcrossTabs);
+    };
+  }, [refetch, queryClient]);
 
   const logout = async () => {
     try {
@@ -66,7 +82,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     clearAuthToken();
     clearAttackLabSession();
     queryClient.clear();
-    window.location.href = "/login";
+    navigate("/login", { replace: true });
   };
 
   // Resolve user: backend /api/auth/me returns User directly with permissions

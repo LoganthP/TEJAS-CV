@@ -31,7 +31,7 @@ else:
         pool_pre_ping=True,
         pool_size=int(settings.db_pool_size),
         max_overflow=int(settings.db_max_overflow),
-        pool_recycle=280,
+        pool_recycle=240,
         pool_timeout=15,
         connect_args={"options": "-c timezone=UTC", "connect_timeout": 10, "prepare_threshold": None},
     )
@@ -314,10 +314,11 @@ def _migrate(conn) -> None:
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {typ}"))
             cols.add(col)
     user_cols = col_cache["users"]
-    if "role" in user_cols:
-        conn.execute(text("UPDATE users SET role = 'client' WHERE role = 'user'"))
-    if "status" in user_cols:
-        conn.execute(text("UPDATE users SET status = 'active' WHERE status IS NULL OR status = ''"))
+    if user_cols:
+        if "role" in user_cols:
+            conn.execute(text("UPDATE users SET role = 'client' WHERE role = 'user'"))
+        if "status" in user_cols:
+            conn.execute(text("UPDATE users SET status = 'active' WHERE status IS NULL OR status = ''"))
 
 
 def _schema_fingerprint() -> str:
@@ -365,6 +366,17 @@ def init_db() -> None:
         _migrate(conn)
         conn.execute(text("INSERT INTO tejas_meta (key, value) VALUES ('schema', :v) "
                           "ON CONFLICT (key) DO UPDATE SET value = excluded.value"), {"v": fp})
+
+
+def check_db_ready() -> tuple[bool, str, str | None]:
+    """Execute a lightweight connectivity probe without mutating state or leaking secrets."""
+    dialect = engine.dialect.name
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return True, dialect, None
+    except Exception as exc:
+        return False, dialect, type(exc).__name__
 
 
 def get_db():

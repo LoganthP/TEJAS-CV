@@ -116,6 +116,10 @@ const RootHandler: React.FC = () => {
     ) {
       return <LandingPage />;
     }
+    const intended = `${location.pathname}${location.search}`;
+    if (intended.startsWith("/") && !intended.startsWith("//") && intended !== "/login") {
+      sessionStorage.setItem("redirect_after_login", intended);
+    }
     return <Navigate to="/login" replace />;
   }
 
@@ -124,9 +128,16 @@ const RootHandler: React.FC = () => {
 
 const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
   const { user, isLoading, isError, error, refetchAuth } = useAuth();
+  const location = useLocation();
   if (isLoading) return <PageLoadingFallback />;
   if (!user && isError) return <CoreOffline onRetry={() => { void refetchAuth(); }} error={error?.message} />;
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) {
+    const intended = `${location.pathname}${location.search}`;
+    if (intended.startsWith("/") && !intended.startsWith("//") && intended !== "/login") {
+      sessionStorage.setItem("redirect_after_login", intended);
+    }
+    return <Navigate to="/login" replace />;
+  }
   return <>{children}</>;
 };
 

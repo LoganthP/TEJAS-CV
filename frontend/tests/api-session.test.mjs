@@ -52,14 +52,27 @@ test('an HTML success response is rejected instead of entering application state
   await assert.rejects(h.client.request('/api/assets'), error => error.status === 502);
 });
 
-test('plain-text errors are readable and network failures are not retried', async () => {
+test('plain-text errors are readable and POST network failures are not retried', async () => {
   const h = clientHarness(async () => new Response('Backend unavailable', { status: 503 }));
-  await assert.rejects(h.client.request('/api/assets'), error => error.status === 503 && error.message === 'Backend unavailable');
+  await assert.rejects(h.client.request('/api/assets', { method: 'POST' }), error => error.status === 503 && error.message === 'Backend unavailable');
   let calls = 0;
   const offline = clientHarness(async () => { calls++; throw new Error('offline'); });
   await assert.rejects(offline.client.request('/api/jobs', { method: 'POST' }), error => error.status === 0);
   assert.equal(calls, 1);
   assert.equal(offline.values.get('tejas_auth_token'), 'current-session');
+});
+
+test('safe GET retries transient 503 errors with backoff without destroying session', async () => {
+  let calls = 0;
+  const h = clientHarness(async () => {
+    calls++;
+    if (calls < 2) return new Response('db waking up', { status: 503 });
+    return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+  });
+  const res = await h.client.request('/api/assets');
+  assert.deepEqual(res, { ok: true });
+  assert.equal(calls, 2);
+  assert.equal(h.values.get('tejas_auth_token'), 'current-session');
 });
 
 function sessionHarness(getMe) {

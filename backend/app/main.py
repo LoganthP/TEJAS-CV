@@ -10,8 +10,10 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from .api import assets, auth, benchmarks, demo, jobs, ml, provenance, system, workspace, ws, sample_details
 from .auth.middleware import AuthMiddleware
@@ -20,13 +22,18 @@ from .config import settings
 from .core.events import bus
 from .core.keys import platform_keys
 from .core.ledger import ensure_genesis
-from .database import SessionLocal, init_db, engine
+from .database import SessionLocal, check_db_ready, init_db, engine
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     if os.environ.get("VERCEL") == "1":
         if engine.dialect.name == "sqlite":
+            if os.environ.get("VERCEL_ENV") == "production":
+                raise RuntimeError(
+                    "Production on Vercel cannot fall back to temporary SQLite storage. "
+                    "Configure DATABASE_URL with a Neon PostgreSQL connection string and redeploy."
+                )
             logging.getLogger(__name__).warning(
                 "Vercel is using temporary SQLite storage. Accounts and sessions will not survive "
                 "cold starts or be shared between instances, so users WILL be logged out randomly. "
@@ -61,6 +68,15 @@ for r in (auth.router, system.router, assets.router, jobs.router, provenance.rou
     app.include_router(r)
 
 
+@app.exception_handler(SQLAlchemyError)
+async def _handle_db_error(_: Request, __: SQLAlchemyError):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database temporarily unavailable. Please retry.", "code": "db_unavailable"},
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 @app.get("/api/health", tags=["system"])
 def health():
     """Liveness + deployment sanity check (no secrets). On Vercel, `persistent_sessions` must be
@@ -73,3 +89,21 @@ def health():
         "signing_key_configured": bool(settings.platform_private_key),
         "vercel": settings.on_vercel,
     }
+
+
+@app.get("/api/health/ready", tags=["system"])
+def readiness():
+    """Live database connectivity readiness check (no secrets)."""
+    ok, dialect, err = check_db_ready()
+    payload = {
+        "status": "ok" if ok else "unavailable",
+        "database": dialect,
+        "db_connected": ok,
+        "persistent_sessions": dialect == "postgresql" or not settings.on_vercel,
+        "signing_key_configured": bool(settings.platform_private_key),
+        "vercel": settings.on_vercel,
+    }
+    if not ok:
+        payload["error_type"] = err
+        return JSONResponse(status_code=503, content=payload)
+    return payload

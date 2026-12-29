@@ -12,6 +12,30 @@ interface LoginStatusState {
   note?: string;
 }
 
+const LOCKOUT_KEY_PREFIX = "tejas_lockout:";
+
+function getStoredLockout(username: string): number | null {
+  if (typeof window === "undefined" || !username.trim()) return null;
+  const raw = sessionStorage.getItem(`${LOCKOUT_KEY_PREFIX}${username.trim().toLowerCase()}`);
+  if (!raw) return null;
+  const ts = Number(raw);
+  if (!Number.isFinite(ts) || ts <= Date.now()) {
+    sessionStorage.removeItem(`${LOCKOUT_KEY_PREFIX}${username.trim().toLowerCase()}`);
+    return null;
+  }
+  return ts;
+}
+
+function setStoredLockout(username: string, expiresAtMs: number | null) {
+  if (typeof window === "undefined" || !username.trim()) return;
+  const key = `${LOCKOUT_KEY_PREFIX}${username.trim().toLowerCase()}`;
+  if (expiresAtMs && expiresAtMs > Date.now()) {
+    sessionStorage.setItem(key, String(expiresAtMs));
+  } else {
+    sessionStorage.removeItem(key);
+  }
+}
+
 export const LoginPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const requestedParam = searchParams.get("requested") || "";
@@ -35,7 +59,11 @@ export const LoginPage: React.FC = () => {
     return null;
   });
 
-  const [lockedUntil, setLockedUntil] = useState<number | null>(null);
+  const [lockedUntil, setLockedUntil] = useState<number | null>(() => getStoredLockout(requestedParam));
+  const [remainingSeconds, setRemainingSeconds] = useState<number>(() => {
+    const stored = getStoredLockout(requestedParam);
+    return stored ? Math.max(0, Math.ceil((stored - Date.now()) / 1000)) : 0;
+  });
   const [loading, setLoading] = useState(false);
   
   const navigate = useNavigate();
@@ -69,16 +97,44 @@ export const LoginPage: React.FC = () => {
   }, [navigate]);
 
   useEffect(() => {
-    if (lockedUntil) {
-      const timer = setInterval(() => {
-        if (Date.now() > lockedUntil) {
-          setLockedUntil(null);
-          setStatusState(null);
-        }
-      }, 1000);
-      return () => clearInterval(timer);
+    if (!username.trim()) return;
+    const stored = getStoredLockout(username);
+    if (stored && stored > Date.now()) {
+      setLockedUntil(stored);
+      setRemainingSeconds(Math.max(0, Math.ceil((stored - Date.now()) / 1000)));
+      setStatusState((prev) =>
+        prev?.type === "locked"
+          ? prev
+          : {
+              type: "locked",
+              message: "Account temporarily locked due to repeated failed logins.",
+              note: "Try again after the countdown expires.",
+            }
+      );
+    } else if (lockedUntil) {
+      setLockedUntil(null);
+      setRemainingSeconds(0);
     }
-  }, [lockedUntil]);
+  }, [username]);
+
+  useEffect(() => {
+    if (!lockedUntil) {
+      setRemainingSeconds(0);
+      return;
+    }
+    const tick = () => {
+      const secs = Math.max(0, Math.ceil((lockedUntil - Date.now()) / 1000));
+      setRemainingSeconds(secs);
+      if (secs <= 0) {
+        setStoredLockout(username, null);
+        setLockedUntil(null);
+        setStatusState(null);
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [lockedUntil, username]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -129,11 +185,23 @@ export const LoginPage: React.FC = () => {
           });
         }
       } else if (err.status === 423) {
-        setLockedUntil(Date.now() + 5 * 60 * 1000);
+        const data = err.data || {};
+        let expiresAtMs: number;
+        if (data.locked_until) {
+          const parsed = Date.parse(data.locked_until);
+          expiresAtMs = Number.isFinite(parsed) ? parsed : Date.now() + 5 * 60 * 1000;
+        } else if (typeof data.retry_after_seconds === "number" && data.retry_after_seconds > 0) {
+          expiresAtMs = Date.now() + data.retry_after_seconds * 1000;
+        } else {
+          expiresAtMs = Date.now() + 5 * 60 * 1000;
+        }
+        setStoredLockout(username, expiresAtMs);
+        setLockedUntil(expiresAtMs);
+        setRemainingSeconds(Math.max(1, Math.ceil((expiresAtMs - Date.now()) / 1000)));
         setStatusState({
           type: "locked",
           message: "Account temporarily locked due to repeated failed logins.",
-          note: "Security lock active for 5 minutes. Try again after the timer expires.",
+          note: "Security lock active. Try again after the timer expires.",
         });
       } else {
         setStatusState({
@@ -141,7 +209,10 @@ export const LoginPage: React.FC = () => {
           message: err.status === 401 ? "Invalid operator ID or passcode."
             : err.status === 422 ? "Check the username and password format."
             : err.status === 429 ? "Too many attempts. Wait before trying again."
+            : err.status === 503 ? "Database temporarily unavailable. Please retry in a moment."
             : err.status === 504 ? "Sign-in timed out. Please try again shortly."
+            : err.status === 502 ? "Unexpected authentication response. Please retry."
+            : err.status === 0 ? "Network offline or unreachable. Check your connection and retry."
             : "Could not reach the sign-in service. Please try again shortly.",
         });
       }
@@ -252,9 +323,9 @@ export const LoginPage: React.FC = () => {
                     Security Lockout Active
                   </strong>
                   <p>{statusState.message}</p>
-                  {lockedUntil && (
+                  {lockedUntil && remainingSeconds > 0 && (
                     <p className="text-xs font-bold text-amber-200 mt-1">
-                      Countdown: {Math.max(0, Math.ceil((lockedUntil - Date.now()) / 1000))}s remaining
+                      Countdown: {remainingSeconds}s remaining
                     </p>
                   )}
                 </div>
@@ -321,6 +392,9 @@ export const LoginPage: React.FC = () => {
             Need clearance? <span className="text-cyan-400 underline decoration-cyan-500/40 underline-offset-2">Request access</span>
           </Link>
         </div>
+        <p className="mt-3 text-center text-[10px] font-mono text-slate-500">
+          Forgot password? Contact your administrator or use the offline recovery CLI.
+        </p>
       </div>
     </div>
   );
