@@ -91,7 +91,8 @@ export async function request<T>(
   }
 
   // Timeout controller (30 mins for file uploads, 30s default)
-  const timeoutMs = options.timeoutMs ?? (options.body instanceof FormData ? 1_800_000 : 30_000);
+  const timeoutMs = options.timeoutMs ?? (options.body instanceof FormData ? 1_800_000 :
+    normEndpoint.startsWith("/api/auth/") ? 60_000 : 30_000);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => {
     controller.abort(new Error(`Request timeout after ${timeoutMs / 1000}s`));
@@ -146,6 +147,12 @@ export async function request<T>(
       errorData = JSON.parse(errorText);
     } catch {}
     
+    // Hosting gateways can issue their own 401. Only the API can confirm expiry.
+    if (response.status === 401 &&
+        ((normEndpoint === "/api/auth/me" && errorData?.detail !== "login required") ||
+         (normEndpoint === "/api/auth/login" && errorData?.detail !== "invalid username or password"))) {
+      throw new ApiError(502, "Unexpected authentication response. Please retry.");
+    }
     let message = `Request failed with status ${response.status}`;
     if (errorData) {
       if (typeof errorData === "string") {

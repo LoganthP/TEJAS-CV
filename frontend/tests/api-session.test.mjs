@@ -124,3 +124,10 @@ test('dataset XHR uploads include bearer authentication and reject HTML', async 
   xhr.onload();
   await assert.rejects(upload, error => error.status === 502);
 });
+
+test('only an application session denial counts as expiry', async () => {
+  for (const [body, status] of [['<html>Unauthorized</html>', 502], ['{"detail":"login required"}', 401]]) {
+    const h = clientHarness(async () => new Response(body, { status: 401 }));
+    await assert.rejects(h.client.request('/api/auth/me'), error => error.status === status);
+  }
+});

@@ -138,7 +138,11 @@ export const LoginPage: React.FC = () => {
       } else {
         setStatusState({
           type: "invalid",
-          message: "Invalid operator ID or passcode.",
+          message: err.status === 401 ? "Invalid operator ID or passcode."
+            : err.status === 422 ? "Check the username and password format."
+            : err.status === 429 ? "Too many attempts. Wait before trying again."
+            : err.status === 504 ? "Sign-in timed out. Please try again shortly."
+            : "Could not reach the sign-in service. Please try again shortly.",
         });
       }
     } finally {
